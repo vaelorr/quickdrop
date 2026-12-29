@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { preview } from 'vite'
@@ -41,7 +41,94 @@ async function localSignaling(context) {
   })
 }
 
-test('pair with PIN, exchange original files and text, and regenerate link', { timeout: 300_000 }, async t => {
+const row = (page, name) => page.locator('li').filter({ hasText: name }).first()
+const button = (page, name, label) => row(page, name).getByRole('button', { name: label, exact: true })
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
+
+async function verifyRecovery(host, phone, t) {
+  for (const page of [host, phone]) {
+    await page.getByRole('button', { name: 'Clear history' }).click()
+    // Inject failures on the actual data channel, below the app's hashing layer.
+    await page.evaluate(() => {
+      const send = RTCDataChannel.prototype.send
+      const fault = window.fault = { frames: 0, cutAt: 0, corrupt: false, dropReceipt: false }
+      RTCDataChannel.prototype.send = function (payload) {
+        if (fault.dropReceipt) {
+          const text = typeof payload === 'string' ? payload : new TextDecoder().decode(payload)
+          if (text.includes('result') && text.includes('complete')) {
+            fault.dropReceipt = false
+            this.close()
+            return
+          }
+        }
+        if (payload instanceof ArrayBuffer && payload.byteLength > 10_000) {
+          if (++fault.frames === fault.cutAt) setTimeout(() => this.close(), 0)
+          if (fault.corrupt) {
+            fault.corrupt = false
+            payload = payload.slice(0)
+            new Uint8Array(payload)[8000] ^= 1
+          }
+        }
+        return send.call(this, payload)
+      }
+    })
+  }
+  const name = 'resume.bin'
+  const data = randomBytes(16 * 1024 * 1024 + 123)
+  const file = { name, mimeType: 'application/octet-stream', buffer: data }
+  const queued = 'queued.txt'
+  await host.locator('input[type=file]').setInputFiles([
+    file, { name: queued, mimeType: 'text/plain', buffer: Buffer.from('next') },
+  ])
+  await button(host, name, 'Pause').dispatchEvent('click')
+  await row(phone, name).getByText('Paused').waitFor()
+  await button(host, queued, 'Cancel').click()
+  await button(host, queued, 'Retry').click()
+  await row(host, queued).getByText('Queued', { exact: true }).waitFor()
+  assert.equal(await phone.evaluate(() => document.documentElement.scrollWidth), 390)
+  const cutAt = await host.evaluate(() => window.fault.cutAt = window.fault.frames + 256)
+  await button(phone, name, 'Resume').click()
+  const reconnecting = page => page.locator('.connectionStrip').getByText('Reconnecting…').waitFor()
+  await Promise.all([host, phone].map(reconnecting))
+  for (const page of [host, phone]) {
+    await row(page, name).getByText('SHA-256 verified').click()
+    assert.equal(await row(page, name).locator('code').innerText(), sha256(data))
+    assert.equal(await page.getByText(name, { exact: true }).count(), 1)
+  }
+  const frames = await host.evaluate(() => window.fault.frames)
+  assert.ok(frames >= 1024 && frames < 1024 + cutAt / 2, 'Resume should only resend unreceived chunks')
+  await button(phone, queued, 'Save').waitFor()
+  const saved = phone.waitForEvent('download')
+  await button(phone, name, 'Save').click()
+  assert.deepEqual(await readFile(await (await saved).path()), data)
+  t.diagnostic('Reconnected at frame ' + cutAt + ' and verified 16 MiB + 123 bytes in ' + frames + ' full frames')
+
+  const downloads = []
+  host.on('download', download => downloads.push(download))
+  const reverse = 'reverse.bin'
+  await phone.locator('input[type=file]').setInputFiles({ ...file, name: reverse })
+  await button(host, reverse, 'Pause').dispatchEvent('click')
+  await row(phone, reverse).getByText('Paused').waitFor()
+  await button(host, reverse, 'Cancel').click()
+  await row(phone, reverse).getByText('Cancelled').waitFor()
+  await phone.evaluate(() => { window.fault.corrupt = true })
+  await button(phone, reverse, 'Retry').click()
+  for (const page of [host, phone]) await row(page, reverse).getByText('SHA-256 mismatch').waitFor()
+  assert.equal(await button(host, reverse, 'Save').count(), 0)
+  assert.equal(downloads.length, 0)
+  // Drop the final acknowledgement. The sender should recover its receipt
+  // without triggering a second download on the receiving device.
+  await host.evaluate(() => { window.fault.dropReceipt = true })
+  const retried = host.waitForEvent('download')
+  await button(phone, reverse, 'Retry').click()
+  await Promise.all([host, phone].map(reconnecting))
+  assert.equal(sha256(await readFile(await (await retried).path())), sha256(data))
+  await row(phone, reverse).getByText('SHA-256 verified').waitFor()
+  assert.equal(downloads.length, 1)
+  t.diagnostic('Rejected a one-bit change, retried in reverse and recovered a lost receipt without a duplicate download')
+}
+
+test('pair with PIN, transfer files and text, recover, and regenerate link', { timeout: 360_000 }, async t => {
   const server = await preview({ preview: { host: '127.0.0.1', port: 0, open: false } })
   t.after(() => server.close())
   const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrome' })
@@ -166,6 +253,7 @@ test('pair with PIN, exchange original files and text, and regenerate link', { t
   await host.getByRole('link', { name: 'https://example.org/test' }).waitFor()
   assert.deepEqual(await readFile(await (await downloaded).path()), reverse)
   await wait(phone, 'empty.zip')
+  assert.equal(await row(phone, 'empty.zip').locator('code').textContent(), sha256(Buffer.alloc(0)))
   const manual = phone.waitForEvent('download')
   await phone.locator('li').filter({ hasText: name }).getByText('Save').click()
   assert.deepEqual(await readFile(await (await manual).path()), data)
@@ -214,6 +302,7 @@ test('pair with PIN, exchange original files and text, and regenerate link', { t
     assert.equal(offset, 512 * 1048576)
     t.diagnostic('Verified ' + offset + ' bytes')
   }
+  await verifyRecovery(host, phone, t)
   await click(host, 'Disconnect')
   await click(host, 'New session')
   await wait(host, 'Waiting for peer')

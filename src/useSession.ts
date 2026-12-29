@@ -1,17 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import Peer, { type DataConnection } from 'peerjs'
-import { save, Transfers, uid, type Item, type Transport } from './transfers'
+import { startSession, type Phase } from './session'
+import type { Room } from './signaling'
+import { finished, save, uid, type Item, type Transfers, type Action } from './transfers'
 
-type Phase = 'Initializing' | 'Waiting for peer' | 'Connecting to peer...' |
-  'Enter PIN' | 'Verifying PIN' | 'Connected (Encrypted P2P)' | 'Disconnected'
-type Session = { target: string; id: string; secret: string }
-const config = { iceServers: [
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
-] }
-let cloudRetryAfter = 0
-
-function session(): Session {
+function session(): Room {
   const random = uid()
   const hash = location.hash.slice(1)
   const match = /^([\w-]+)\.([a-f0-9]{32})$/.exec(hash)
@@ -31,18 +23,21 @@ export function useSession() {
   const autoRef = useRef(auto)
   const secret = useRef('')
   const urls = useRef(new Set<string>())
+  const sessionRef = useRef<ReturnType<typeof startSession> | undefined>(undefined)
   const engine = useRef<Transfers | undefined>(undefined)
-  const verify = useRef<(value: string) => void>(() => {})
-  const shutdown = useRef<() => void>(() => {})
 
   const clear = useCallback(() => {
     for (const url of urls.current) URL.revokeObjectURL(url)
     urls.current.clear()
-    setItems(list => list.filter(i => i.type === 'file' && (i.status === 'active' || i.status === 'queued')))
+    sessionRef.current?.transfers.clearHistory()
+    setItems(list => list.filter(i => !finished(i)))
   }, [])
 
   const restart = useCallback((fresh: boolean, retry = false) => {
-    shutdown.current()
+    if (retry && sessionRef.current?.retry()) return
+    sessionRef.current?.close()
+    engine.current = undefined
+    setItems(list => list.map(item => item.type === 'file' && item.retryable ? { ...item, retryable: false } : item))
     if (fresh) {
       history.replaceState(null, '', location.pathname + location.search)
       secret.current = ''
@@ -51,13 +46,13 @@ export function useSession() {
     }
     setReason('')
     setPhase('Initializing')
-    setRoom(current => retry && !current.target ? { ...current } : session())
+    setRoom(previous => retry && !previous.target ? { ...previous } : session())
   }, [clear])
 
   useEffect(() => {
     const changed = () => restart(false)
     const away = (event: PageTransitionEvent) => {
-      shutdown.current()
+      sessionRef.current?.close()
       if (!event.persisted) clear()
     }
     const back = (event: PageTransitionEvent) => { if (event.persisted) restart(false) }
@@ -72,241 +67,48 @@ export function useSession() {
   }, [clear, restart])
 
   useEffect(() => {
-    const { id, target } = room
-    const host = !target
-    let stopped = false
-    let connection: DataConnection | RTCDataChannel | undefined
-    let ready = false
-    let timer: number
-    let peer: Peer | undefined
-    let backupTimer: number
-    let probeTimer: number
-    let leave: (() => void) | undefined
-    let discovering = false
-    const stop = () => {
-      if (stopped) return
-      stopped = true
-      clearTimeout(timer)
-      clearTimeout(backupTimer)
-      clearInterval(probeTimer)
-      leave?.()
-      engine.current?.stop()
-      engine.current = undefined
-      verify.current = () => {}
-      connection?.close()
-      peer?.destroy()
-    }
-    shutdown.current = stop
-    const disconnect = (message = 'The other device left the session.') => {
-      if (stopped) return
-      stop()
-      setReason(message)
-      setPhase('Disconnected')
-    }
-    const timeout = (ms: number) => {
-      clearTimeout(timer)
-      timer = window.setTimeout(() => disconnect('Connection timed out.'), ms)
-    }
-    const update = (item: Item) => setItems(list => {
-      const index = list.findIndex(i => i.key === item.key)
-      if (index < 0) return [item, ...list]
-      return list.map((old, j) => j === index ? item : old)
+    const active = startSession(room, {
+      status(next, detail = '') {
+        engine.current = next === 'Connected (Encrypted P2P)' ? sessionRef.current?.transfers : undefined
+        setReason(detail)
+        setPhase(next)
+      },
+      pin: () => secret.current,
+      collision: () => restart(false),
+      update: item => setItems(list => {
+        const index = list.findIndex(i => i.key === item.key)
+        if (index < 0) return [item, ...list]
+        return list.map((old, j) => j === index ? item : old)
+      }),
+      received(url, name) {
+        urls.current.add(url)
+        if (autoRef.current) save(url, name)
+      },
     })
-    const attach = (link: DataConnection | RTCDataChannel) => {
-      if (connection || stopped || ('serialization' in link && (link.serialization !== 'binary' || !link.reliable))) {
-        link.close()
-        return
-      }
-      connection = link
-      clearTimeout(backupTimer)
-      if ('serialization' in link) {
-        leave?.()
-        leave = undefined
-      } else {
-        peer?.destroy()
-      }
-      const conn: Transport = 'serialization' in link ? link : {
-        dataChannel: link,
-        get open() { return link.readyState === 'open' },
-        send(data) {
-          if (data instanceof ArrayBuffer) link.send(data)
-          else link.send(JSON.stringify(data))
-        },
-      }
-      setPhase('Connecting to peer...')
-      timeout(30_000)
-      let attempts = 0
-      let stage: 'opening' | 'challenge' | 'pin' | 'answer' = 'opening'
-      const control = (packet: object) => {
-        void Promise.resolve(conn.send(packet)).catch(() => disconnect('Could not pair devices.'))
-      }
-      const paired = () => {
-        clearTimeout(timer)
-        ready = true
-        engine.current = new Transfers(conn, update, (url, name) => {
-          urls.current.add(url)
-          if (autoRef.current) save(url, name)
-        }, () => disconnect('Transfer interrupted. Please reconnect.'))
-        setPhase('Connected (Encrypted P2P)')
-      }
-      const opened = () => {
-        if (stopped || connection !== link) return
-        stage = 'challenge'
-        if (host) {
-          control({ type: 'hello', pin: !!secret.current })
-          if (secret.current) {
-            setPhase('Verifying PIN')
-            timeout(120_000)
-          }
-        }
-      }
-      const read = (raw: unknown) => {
-        if (stopped || connection !== link) return
-        try {
-          if (ready) return engine.current?.read(raw)
-          const packet = raw as { type: string; pin?: unknown }
-          if (host && stage === 'challenge' && packet.type === 'join') {
-            if (secret.current && packet.pin !== secret.current) {
-              if (++attempts >= 3) return disconnect('Too many incorrect PIN attempts.')
-              control({ type: 'retry-pin' })
-              return
-            }
-            control({ type: 'ready' })
-            return paired()
-          }
-          if (!host) {
-            if (stage === 'answer' && packet.type === 'ready') {
-              setReason('')
-              return paired()
-            }
-            if ((stage === 'challenge' && packet.type === 'hello') ||
-                (stage === 'answer' && packet.type === 'retry-pin')) {
-              const answer = (value: string) => {
-                stage = 'answer'
-                setPhase('Connecting to peer...')
-                timeout(30_000)
-                control({ type: 'join', pin: value })
-              }
-              if (packet.type === 'hello' && !packet.pin) return answer('')
-              stage = 'pin'
-              timeout(120_000)
-              setReason(packet.type === 'retry-pin' ? 'Incorrect PIN. Try again.' : '')
-              setPhase('Enter PIN')
-              verify.current = answer
-              return
-            }
-          }
-          disconnect('Unexpected pairing message.')
-        } catch { disconnect('Invalid or incomplete transfer.') }
-      }
-      const closed = () => { if (connection === link) disconnect() }
-      const failed = () => { if (connection === link) disconnect('Peer connection failed.') }
-      if ('serialization' in link) {
-        link.on('open', opened)
-        link.on('data', read)
-        link.on('close', closed)
-        link.on('error', failed)
-      } else {
-        // A negotiated channel can open locally before the remote end exists.
-        // Let the guest announce itself until the host's first reply.
-        link.onmessage = ({ data }) => {
-          if (host && data === 'start') {
-            if (stage === 'opening' && conn.open) opened()
-            return
-          }
-          clearInterval(probeTimer)
-          try { read(typeof data === 'string' ? JSON.parse(data) : data) }
-          catch { failed() }
-        }
-        link.onclose = closed
-        link.onerror = failed
-        if (!host) {
-          const start = () => {
-            opened()
-            link.send('start')
-            probeTimer = window.setInterval(() => {
-              if (conn.open) link.send('start')
-            }, 800)
-          }
-          if (conn.open) start()
-          else link.onopen = start
-        }
-      }
+    sessionRef.current = active
+    return () => {
+      active.close()
+      sessionRef.current = undefined
+      engine.current = undefined
     }
-
-    if (target && !/^[\w-]{1,128}$/.test(target)) {
-      disconnect('Invalid pairing link.')
-      return stop
-    }
-
-    const discover = async () => {
-      if (stopped || connection || discovering || !room.secret) return
-      discovering = true
-      const failed = () => {
-        if (!peer?.open || connection instanceof RTCDataChannel) disconnect('Pairing unavailable. Check your network and retry.')
-      }
-      try {
-        const backup = await import('./discovery')
-        if (stopped || connection) return
-        leave = backup.discover(target || id, room.secret, config, attach, failed)
-        if (host) setPhase('Waiting for peer')
-      } catch { failed() }
-    }
-    const fallback = (unavailable = false) => {
-      if (stopped || ready || connection instanceof RTCDataChannel) return
-      if (!room.secret || connection?.open) return disconnect('Pairing unavailable. Check the link and retry.')
-      if (!unavailable) cloudRetryAfter = Date.now() + 60_000
-      clearTimeout(timer)
-      const old = peer
-      peer = undefined
-      connection = undefined
-      old?.destroy()
-      if (!host) {
-        setPhase('Connecting to peer...')
-        timeout(35_000)
-      }
-      void discover()
-    }
-    try {
-      if (room.secret && Date.now() < cloudRetryAfter) {
-        fallback(true)
-        return stop
-      }
-      timer = window.setTimeout(() => fallback(), 8000)
-      const cloud = new Peer(id, { config })
-      peer = cloud
-      peer.on('open', () => {
-        if (stopped || connection || peer !== cloud) return
-        clearTimeout(timer)
-        if (host) {
-          setPhase('Waiting for peer')
-          // The guest alone may be rate limited. Listen on both paths.
-          backupTimer = window.setTimeout(discover, 3000)
-        } else attach(cloud.connect(target, { serialization: 'binary', reliable: true }))
-      })
-      peer.on('connection', conn => host ? attach(conn) : conn.close())
-      peer.on('error', err => {
-        if (stopped || ready || peer !== cloud) return
-        if (err.type === 'unavailable-id') return restart(false)
-        fallback(err.type === 'peer-unavailable')
-      })
-      // An established WebRTC session can outlive its signaling socket.
-      peer.on('disconnected', () => { if (peer === cloud) fallback() })
-      peer.on('close', () => { if (peer === cloud) fallback() })
-    } catch { disconnect('WebRTC is unavailable in this browser.') }
-    return stop
   }, [room, restart])
 
   return {
     host: !room.target, phase, reason, items, auto, pin, restart, clear, engine,
     link: `${location.origin}${location.pathname}#${room.target || room.id}${room.secret ? '.' + room.secret : ''}`,
     connected: phase === 'Connected (Encrypted P2P)',
+    reconnecting: phase === 'Reconnecting…',
+    control(key: string, action: Action) {
+      if (sessionRef.current?.transfers.act(key, action) && action === 'retry') {
+        setItems(list => list.filter(item => item.key !== key))
+      }
+    },
     setPin(value: string) {
       if (room.target || (phase !== 'Waiting for peer' && phase !== 'Initializing')) return
       secret.current = value
       setPin(value)
     },
-    verify: (value: string) => verify.current(value),
+    verify: (value: string) => sessionRef.current?.verify(value),
     setAuto(value: boolean) {
       autoRef.current = value
       setAuto(value)

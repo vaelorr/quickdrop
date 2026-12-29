@@ -151,6 +151,12 @@ h2 svg { width: 21px; height: 21px; color: var(--color-mint) }
 .rowIcon svg { width: 18px; height: 18px }
 .meta { color: var(--muted); font-size: 12px; margin-bottom: 3px }
 .row .copy { min-width: 78px }
+.transferActions { display: flex; gap: 6px }
+.transferActions .secondary { padding: 0; width: 37px }
+.checksum { margin-top: 4px; color: var(--muted); font-size: 12px }
+.checksum summary { display: inline-flex; align-items: center; gap: 5px; cursor: pointer }
+.checksum summary:hover, .checksum svg { color: var(--color-mint) }
+.checksum code { display: block; overflow-wrap: anywhere; user-select: all; margin-top: 4px }
 .thumbnail { cursor: zoom-in; flex-shrink: 0; border-radius: 8px }
 .thumbnail:hover { outline: 1px solid var(--color-mint) }
 progress { height: 5px; border-radius: 4px; overflow: hidden; accent-color: var(--color-mint) }

@@ -41,7 +41,7 @@ export default function App() {
   const offline = s.phase === 'Disconnected'
   const waiting = s.host && (s.phase === 'Waiting for peer' || s.phase === 'Initializing')
   const showQR = s.host || s.connected
-  const collapsed = s.connected && !qrOpen
+  const collapsed = s.reconnecting || (s.connected && !qrOpen)
   useEffect(() => { if (!s.connected) setQrOpen(false) }, [s.connected])
   const { engine } = s
 
@@ -170,6 +170,9 @@ export default function App() {
     </header>
     <main className="shell">
       <section className="panel session">
+        {s.reconnecting && <div className="connectionStrip">
+          <h1 role="status"><RefreshCw size={16} className="motion-safe:animate-spin"/>Reconnecting…</h1>
+        </div>}
         {s.connected && <div className="connectionStrip">
           <h1 role="status"><i/>Connected <span>(Encrypted P2P)</span></h1>
           <button className="secondary" aria-expanded={qrOpen} aria-controls="pair-details"
@@ -250,7 +253,8 @@ export default function App() {
         <button className="primary" onClick={send} title="Enter to send">
           <Send size={16}/>Send</button>
       </section>
-      <History items={s.items} auto={s.auto} setAuto={s.setAuto} clear={s.clear} notify={notify}/>
+      <History items={s.items} auto={s.auto} setAuto={s.setAuto} clear={s.clear}
+        notify={notify} control={s.control} connected={s.connected}/>
       <footer className="py-1 text-center text-xs">
         <p className="text-zinc-500">Encrypted peer-to-peer · No cloud storage</p>
         <p className="mt-1.5 text-zinc-400">
