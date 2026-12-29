@@ -1,13 +1,12 @@
 # QuickDrop
 
-Send photos, videos, without compression and files directly between your phone and PC,
-no sign-ups, no file limits, and nothing uploaded to the cloud.
+Send files, photos, videos, text and links between your phone and computer. Nothing to install, no account needed.
 
-### [Open QuickDrop](https://vaelorr.github.io/quickdrop/)
+[Open QuickDrop](https://vaelorr.github.io/quickdrop/)
 
-- **Full quality:** Photos and videos arrive completely untouched, with zero compression.
-- **Instant pairing:** Scan one QR code to connect your devices in seconds.
-- **100% private:** Files go straight from one device to the other, nothing is ever stored online.
+- Scan the QR code or share a link to connect your devices.
+- Photos and videos keep their original quality.
+- Files go straight to your other device without being stored in the cloud.
 
 ## Run locally
 
